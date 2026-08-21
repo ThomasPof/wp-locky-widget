@@ -97,6 +97,8 @@ function lk_activate_locky_plugin() {
     require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
     dbDelta($sql);
 
+    delete_transient('lk_lock_names_map');
+
     // Planification du Cron Job lors de l'activation
     lk_schedule_checkout_sms_cron();
 }
@@ -142,6 +144,8 @@ function lk_clear_checkout_sms_cron() {
     if ($timestamp) {
         wp_unschedule_event($timestamp, 'lk_checkout_sms_daily_event');
     }
+
+    delete_transient('lk_lock_names_map');
 }
 
 /**

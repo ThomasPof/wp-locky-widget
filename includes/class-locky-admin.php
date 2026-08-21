@@ -13,6 +13,8 @@ class Locky_Admin {
         add_action('admin_menu', [__CLASS__, 'add_admin_menu']);
         add_action('admin_init', [__CLASS__, 'register_locky_settings']);
         add_action('admin_init', [__CLASS__, 'handle_delete_reservation']);
+        add_action('admin_init', [__CLASS__, 'handle_export_csv']);
+        add_action('admin_init', [__CLASS__, 'handle_clear_lock_cache']);
 
         add_action('admin_enqueue_scripts', [__CLASS__, 'enqueue_admin_assets']);
     }
@@ -41,6 +43,16 @@ class Locky_Admin {
             'locky-settings',
             [__CLASS__, 'render_settings_page']
         );
+
+        // Sous-menu : Statistiques
+        add_submenu_page(
+            'locky-reservations',
+            'Statistiques Locky',
+            'Statistiques',
+            'manage_options',
+            'locky-stats',
+            [__CLASS__, 'render_stats_page']
+        );
     }
 
     /**
@@ -59,12 +71,32 @@ class Locky_Admin {
     }
 
     /**
+     * Vide le cache transient des noms de cadenas
+     */
+    public static function handle_clear_lock_cache() {
+        if (!isset($_GET['action']) || $_GET['action'] !== 'clear_lock_cache') return;
+        if (!current_user_can('manage_options')) wp_die('Non autorisé.');
+        if (!isset($_GET['_wpnonce']) || !wp_verify_nonce($_GET['_wpnonce'], 'clear_lock_cache')) wp_die('Action non autorisée.');
+
+        delete_transient('lk_lock_names_map');
+
+        wp_safe_redirect(admin_url('admin.php?page=locky-settings&cache_cleared=1'));
+        exit;
+    }
+
+    /**
      * Rendu HTML de la page des réglages
      */
     public static function render_settings_page() {
+        $clear_cache_url = wp_nonce_url(admin_url('admin.php?page=locky-settings&action=clear_lock_cache'), 'clear_lock_cache');
         ?>
         <div class="wrap">
             <h1>Configuration de l'API Locky / TTLock</h1>
+
+            <?php if (isset($_GET['cache_cleared'])) : ?>
+                <div class="notice notice-success is-dismissible"><p>Cache des noms de cadenas vidé avec succès.</p></div>
+            <?php endif; ?>
+
             <p class="description">
                 Pour que le plugin fonctionne correctement, vous devez renseigner vos identifiants TTLock et SMSFactor ci-dessous.<br>
                 Ces informations sont stockées dans la base de données WordPress et ne sont pas exposées publiquement.
@@ -142,6 +174,12 @@ class Locky_Admin {
 
                 <?php submit_button('Sauvegarder'); ?>
             </form>
+
+            <hr>
+            <h2>Outils</h2>
+            <p class="description">Les noms des cadenas sont mis en cache 1 heure pour limiter les appels à l'API TTLock. Videz le cache si vous venez de renommer un cadenas.</p>
+            <a href="<?php echo esc_url($clear_cache_url); ?>" class="button">Vider le cache des noms de cadenas</a>
+
         </div>
         <?php
     }
@@ -254,19 +292,271 @@ class Locky_Admin {
     }
 
     /**
-     * Enregistre et charge le script JS pour l'administration
+     * Gestion de l'export CSV des réservations
      */
+    public static function handle_export_csv() {
+        if (!isset($_GET['page']) || $_GET['page'] !== 'locky-stats') return;
+        if (!isset($_GET['action']) || $_GET['action'] !== 'export_csv') return;
+        if (!current_user_can('manage_options')) wp_die('Non autorisé.');
+        if (!isset($_GET['_wpnonce']) || !wp_verify_nonce($_GET['_wpnonce'], 'locky_export_csv')) wp_die('Action non autorisée.');
+
+        global $wpdb;
+        $table_name = $wpdb->prefix . 'locky_reservations';
+
+        $year = isset($_GET['year']) && is_numeric($_GET['year']) ? intval($_GET['year']) : null;
+
+        if ($year) {
+            $rows = $wpdb->get_results($wpdb->prepare(
+                "SELECT * FROM $table_name WHERE YEAR(start_date) = %d ORDER BY start_date ASC",
+                $year
+            ), ARRAY_A);
+            $filename = "reservations-$year.csv";
+        } else {
+            $rows = $wpdb->get_results("SELECT * FROM $table_name ORDER BY start_date ASC", ARRAY_A);
+            $filename = "reservations-toutes.csv";
+        }
+
+        header('Content-Type: text/csv; charset=utf-8');
+        header('Content-Disposition: attachment; filename="' . $filename . '"');
+        header('Pragma: no-cache');
+        header('Expires: 0');
+
+        $out = fopen('php://output', 'w');
+        fprintf($out, chr(0xEF) . chr(0xBB) . chr(0xBF)); // BOM UTF-8
+
+        fputcsv($out, ['ID', 'Cadenas (ID)', 'Nom client', 'Téléphone', 'Date début', 'Durée (jours)', 'Code généré', 'Date de demande'], ';');
+
+        foreach ($rows as $row) {
+            fputcsv($out, [
+                $row['id'],
+                $row['lock_id'],
+                $row['client_name'],
+                $row['client_phone'],
+                $row['start_date'],
+                $row['duration_days'],
+                $row['generated_code'],
+                $row['created_at'],
+            ], ';');
+        }
+
+        fclose($out);
+        exit;
+    }
+
+    /**
+     * Rendu HTML de la page statistiques
+     */
+    public static function render_stats_page() {
+        global $wpdb;
+        $table_name = $wpdb->prefix . 'locky_reservations';
+
+        // Récupération des années disponibles
+        $years = $wpdb->get_col("SELECT DISTINCT YEAR(start_date) FROM $table_name ORDER BY 1 DESC");
+
+        // Année sélectionnée
+        $selected_year = isset($_GET['stats_year']) && is_numeric($_GET['stats_year']) ? intval($_GET['stats_year']) : 'all';
+
+        // --- Données : jours par cadenas ---
+        if ($selected_year === 'all') {
+            $locks_data = $wpdb->get_results(
+                "SELECT lock_id, YEAR(start_date) AS year, SUM(duration_days) AS total_days
+                 FROM $table_name
+                 GROUP BY lock_id, YEAR(start_date)
+                 ORDER BY lock_id, year"
+            );
+        } else {
+            $locks_data = $wpdb->get_results($wpdb->prepare(
+                "SELECT lock_id, YEAR(start_date) AS year, SUM(duration_days) AS total_days
+                 FROM $table_name
+                 WHERE YEAR(start_date) = %d
+                 GROUP BY lock_id, YEAR(start_date)
+                 ORDER BY lock_id",
+                $selected_year
+            ));
+        }
+
+        // --- Données : jours par personne ---
+        if ($selected_year === 'all') {
+            $persons_data = $wpdb->get_results(
+                "SELECT client_name, YEAR(start_date) AS year, SUM(duration_days) AS total_days
+                 FROM $table_name
+                 GROUP BY client_name, YEAR(start_date)
+                 ORDER BY total_days DESC"
+            );
+        } else {
+            $persons_data = $wpdb->get_results($wpdb->prepare(
+                "SELECT client_name, YEAR(start_date) AS year, SUM(duration_days) AS total_days
+                 FROM $table_name
+                 WHERE YEAR(start_date) = %d
+                 GROUP BY client_name, YEAR(start_date)
+                 ORDER BY total_days DESC",
+                $selected_year
+            ));
+        }
+
+        // Récupération des noms de cadenas depuis l'API (avec cache)
+        $lock_names_map = Locky_API::get_lock_names_map();
+
+        // Remplace les lock_id par leur nom dans les données
+        foreach ($locks_data as $row) {
+            $id = (string)$row->lock_id;
+            if (isset($lock_names_map[$id])) {
+                $row->lock_id = $lock_names_map[$id];
+            }
+        }
+
+        // Prépare les structures pour Chart.js
+        // Graphique cadenas : labels = noms de cadenas, datasets = années
+        $locks_chart   = self::build_chart_data($locks_data,   'lock_id',      $years, $selected_year);
+        $persons_chart = self::build_chart_data($persons_data, 'client_name',  $years, $selected_year);
+
+        $export_base = wp_nonce_url(admin_url('admin.php?page=locky-stats&action=export_csv'), 'locky_export_csv');
+        $export_all  = $export_base;
+        $export_year = $selected_year !== 'all' ? $export_base . '&year=' . $selected_year : null;
+
+        $page_url = admin_url('admin.php?page=locky-stats');
+        ?>
+        <div class="wrap">
+            <h1 class="wp-heading-inline">Statistiques Locky</h1>
+            <hr class="wp-header-end">
+
+            <!-- Filtres -->
+            <form method="get" action="<?php echo esc_url($page_url); ?>" style="margin: 20px 0; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+                <input type="hidden" name="page" value="locky-stats">
+                <label for="stats_year" style="font-weight: 600;">Afficher l'année :</label>
+                <select name="stats_year" id="stats_year" style="min-width: 130px;">
+                    <option value="all" <?php selected($selected_year, 'all'); ?>>Toutes les années</option>
+                    <?php foreach ($years as $y) : ?>
+                        <option value="<?php echo esc_attr($y); ?>" <?php selected($selected_year, intval($y)); ?>><?php echo esc_html($y); ?></option>
+                    <?php endforeach; ?>
+                </select>
+                <button type="submit" class="button button-primary">Appliquer</button>
+            </form>
+
+            <!-- Export CSV -->
+            <div style="margin-bottom: 28px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+                <strong>Export CSV :</strong>
+                <a href="<?php echo esc_url($export_all); ?>" class="button">⬇ Toutes les réservations</a>
+                <?php if ($export_year) : ?>
+                    <a href="<?php echo esc_url($export_year); ?>" class="button button-secondary">⬇ Réservations <?php echo esc_html($selected_year); ?></a>
+                <?php endif; ?>
+            </div>
+
+            <?php if (empty($years)) : ?>
+                <p style="font-style: italic; color: #64748b;">Aucune réservation enregistrée pour le moment.</p>
+            <?php else : ?>
+
+            <!-- Graphique 1 : Jours par cadenas -->
+            <div style="background:#fff; border:1px solid #ccd0d4; border-radius:4px; padding:24px; margin-bottom:28px; max-width:900px;">
+                <h2 style="margin-top:0;">Jours de réservation par cadenas</h2>
+                <p class="description" style="margin-bottom:16px;">
+                    Nombre de jours cumulés par identifiant de cadenas
+                    <?php echo $selected_year === 'all' ? '— toutes années confondues (couleurs par année)' : 'pour ' . esc_html($selected_year); ?>.
+                </p>
+                <canvas id="chartLocks" height="110"></canvas>
+            </div>
+
+            <!-- Graphique 2 : Jours par personne -->
+            <div style="background:#fff; border:1px solid #ccd0d4; border-radius:4px; padding:24px; max-width:900px;">
+                <h2 style="margin-top:0;">Jours de réservation par personne</h2>
+                <p class="description" style="margin-bottom:16px;">
+                    Nombre de jours cumulés par personne
+                    <?php echo $selected_year === 'all' ? '— toutes années confondues (couleurs par année)' : 'pour ' . esc_html($selected_year); ?>.
+                </p>
+                <canvas id="chartPersons" height="110"></canvas>
+            </div>
+
+            <?php endif; ?>
+        </div>
+
+        <?php
+        // Passage des données des graphiques au script JS externe
+        wp_localize_script('locky-stats-js', 'lockyStatsData', [
+            'locks'   => $locks_chart,
+            'persons' => $persons_chart,
+        ]);
+    }
+
+    /**
+     * Construit la structure de données pour Chart.js depuis les résultats SQL.
+     *
+     * @param array  $rows          Résultats de la requête (objets avec lock_id/client_name, year, total_days)
+     * @param string $label_field   Champ utilisé comme label (lock_id ou client_name)
+     * @param array  $years         Liste de toutes les années disponibles
+     * @param mixed  $selected_year Année sélectionnée ou 'all'
+     */
+    private static function build_chart_data(array $rows, string $label_field, array $years, $selected_year): array {
+        if (empty($rows)) {
+            return ['labels' => [], 'datasets' => []];
+        }
+
+        // Collecte des labels uniques (cadenas ou personnes)
+        $labels = [];
+        foreach ($rows as $row) {
+            $lbl = $row->$label_field;
+            if (!in_array($lbl, $labels, true)) {
+                $labels[] = $lbl;
+            }
+        }
+
+        if ($selected_year === 'all') {
+            // Un dataset par année
+            $datasets = [];
+            foreach ($years as $y) {
+                $data = [];
+                foreach ($labels as $lbl) {
+                    $val = 0;
+                    foreach ($rows as $row) {
+                        if ((string)$row->$label_field === (string)$lbl && (string)$row->year === (string)$y) {
+                            $val = (int)$row->total_days;
+                            break;
+                        }
+                    }
+                    $data[] = $val;
+                }
+                $datasets[] = ['label' => (string)$y, 'data' => $data];
+            }
+        } else {
+            // Un seul dataset
+            $data = [];
+            foreach ($labels as $lbl) {
+                $val = 0;
+                foreach ($rows as $row) {
+                    if ((string)$row->$label_field === (string)$lbl) {
+                        $val = (int)$row->total_days;
+                        break;
+                    }
+                }
+                $data[] = $val;
+            }
+            $datasets = [['label' => (string)$selected_year, 'data' => $data]];
+        }
+
+        return ['labels' => $labels, 'datasets' => $datasets];
+    }
+
+
     public static function enqueue_admin_assets($hook) {
-        if (strpos($hook, 'locky-reservations') === false && strpos($hook, 'locky-settings') === false) {
+        if (strpos($hook, 'locky-reservations') === false
+            && strpos($hook, 'locky-settings') === false
+            && strpos($hook, 'locky-stats') === false) {
             return;
         }
 
         wp_register_script('locky-admin-js', LK_PLUGIN_URL . 'assets/js/locky-admin.js', [], '1.0.0', true);
 
         wp_localize_script('locky-admin-js', 'lockyAdminData', [
-            'root_url' => esc_url_raw(rest_url('locky-widget/v1/'))
+            'root_url'  => esc_url_raw(rest_url('locky-widget/v1/')),
+            'lockNames' => Locky_API::get_lock_names_map(),
         ]);
 
         wp_enqueue_script('locky-admin-js');
+
+        // Chart.js + script stats uniquement sur la page statistiques
+        if (strpos($hook, 'locky-stats') !== false) {
+            wp_enqueue_script('chartjs', 'https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js', [], '4', true);
+            wp_register_script('locky-stats-js', LK_PLUGIN_URL . 'assets/js/locky-stats.js', ['chartjs'], '1.0.0', true);
+            wp_enqueue_script('locky-stats-js');
+        }
     }
 }

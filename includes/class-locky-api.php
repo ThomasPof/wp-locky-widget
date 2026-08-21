@@ -494,4 +494,44 @@ class Locky_API {
 
         return false;
     }
+
+    /**
+     * Retourne un tableau associatif [ lock_id => lockName ] depuis l'API TTLock.
+     * Le résultat est mis en cache 1 heure via un transient WordPress.
+     */
+    public static function get_lock_names_map(): array {
+        $cached = get_transient('lk_lock_names_map');
+        if ($cached !== false) {
+            return $cached;
+        }
+
+        $token = self::get_access_token();
+        if (!$token) return [];
+
+        $url = add_query_arg([
+            'clientId'    => LK_CLIENT_ID,
+            'accessToken' => $token,
+            'pageNo'      => 1,
+            'pageSize'    => 100,
+            'date'        => time() * 1000,
+        ], self::$base_url . '/v3/lock/list');
+
+        $response = wp_remote_get($url);
+        if (is_wp_error($response)) return [];
+
+        $json = json_decode(wp_remote_retrieve_body($response), true);
+        $map  = [];
+
+        if (!empty($json['list'])) {
+            foreach ($json['list'] as $lock) {
+                if (isset($lock['lockId'])) {
+                    $map[(string)$lock['lockId']] = $lock['lockAlias'] ?? $lock['lockName'] ?? (string)$lock['lockId'];
+                }
+            }
+        }
+
+        set_transient('lk_lock_names_map', $map, HOUR_IN_SECONDS);
+
+        return $map;
+    }
 }
