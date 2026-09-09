@@ -69,7 +69,7 @@ class Locky_API {
             return new WP_REST_Response(['success' => false, 'error' => 'Champs obligatoires manquants.'], 400);
         }
 
-        if ($duration_days < 1 || $duration_days > 3) {
+        if ($duration_days < 1 || $duration_days > 6) {
             return new WP_REST_Response(['success' => false, 'error' => 'Durée invalide.'], 400);
         }
 
