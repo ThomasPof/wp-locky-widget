@@ -105,19 +105,14 @@ const LockyWidget = {
 	 * Chargement séquentiel des données (Cadenas puis Réservations)
 	 */
 	loadWidgetData() {
-		// On lance les deux fetch en même temps
-		Promise.all([
-			fetch(`${this.baseUrl}list-locks`).then((res) => res.json()),
-			fetch(`${this.baseUrl}get-all-reservations`).then((res) => res.json()),
-		])
-			.then(([locksData, reservationsData]) => {
+		fetch(`${this.baseUrl}list-locks`)
+			.then((res) => res.json())
+			.then((locksData) => {
 				// 1. On traite d'abord la liste des cadenas pour hydrater "this.lockNames"
 				this.populateLockSelect(locksData);
 
-				// 2. On initialise le calendrier (qui a maintenant accès aux noms via "this.lockNames")
-				if (reservationsData.success) {
-					this.initFullCalendar(reservationsData.reservations);
-				}
+				// 2. On initialise le calendrier, qui récupère lui-même les réservations du mois affiché
+				this.initFullCalendar();
 				this.elements.initialLoading.style.display = "none";
 			})
 			.catch((err) => {
@@ -170,14 +165,8 @@ const LockyWidget = {
 										<strong>Vérifie le matos AVANT de voler. En cas de dégradation, vous serez tenu responsable si cela est découvert par le prochain emprunteur.</strong>
                 `;
 					this.elements.lockForm.style.display = "none"; // Cache le formulaire après succès
-					// get all events (with new reservation) and re-render the calendar
-					fetch(`${this.baseUrl}get-all-reservations`)
-						.then((res) => res.json())
-						.then((reservationsData) => {
-							if (reservationsData.success) {
-								this.initFullCalendar(reservationsData.reservations);
-							}
-						});
+					// recharge les réservations (avec la nouvelle) pour la période affichée
+					if (this.calendarInstance) this.calendarInstance.refetchEvents();
 				} else {
 					this.elements.resultBox.textContent =
 						data.error || "Erreur de génération.";
@@ -273,33 +262,60 @@ const LockyWidget = {
 		return this.lockColorMap[lockId];
 	},
 
+	formatLocalDate(date) {
+		const pad = (n) => String(n).padStart(2, "0");
+		return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+	},
+
+	/**
+	 * Récupère les réservations du mois affiché, +/- 1 mois, et les convertit en événements FullCalendar
+	 */
+	fetchReservations(fetchInfo) {
+		// Le milieu de la plage visible tombe toujours dans le mois affiché (grille ou liste)
+		const middle = new Date((fetchInfo.start.getTime() + fetchInfo.end.getTime()) / 2);
+		const rangeStart = new Date(middle.getFullYear(), middle.getMonth() - 1, 1);
+		const rangeEnd = new Date(middle.getFullYear(), middle.getMonth() + 2, 1); // exclu
+
+		const params = new URLSearchParams({
+			start: this.formatLocalDate(rangeStart),
+			end: this.formatLocalDate(rangeEnd),
+		});
+
+		return fetch(`${this.baseUrl}get-all-reservations?${params}`)
+			.then((res) => res.json())
+			.then((data) => {
+				if (!data.success) throw new Error(data.error || "Erreur de chargement.");
+
+				const events = data.reservations.map((res) => {
+					const startDate = new Date(res.start_date);
+					const endDate = new Date(res.start_date);
+					endDate.setDate(startDate.getDate() + (parseInt(res.duration_days) || 1));
+
+					return {
+						id: res.id, // CRUCIAL : On passe l'ID SQL de la réservation
+						title:
+							res.client_name + (res.client_phone ? ` (${res.client_phone})` : ""),
+						start: res.start_date,
+						end: endDate.toISOString().split("T")[0],
+						allDay: true,
+						backgroundColor: this.getLockColor(res.lock_id),
+						color: this.getLockColor(res.lock_id),
+					};
+				});
+
+				this.renderLegend();
+				return events;
+			});
+	},
+
 	/**
 	 * Initialisation et configuration de FullCalendar
 	 */
-	initFullCalendar(reservations) {
+	initFullCalendar() {
 		if (!this.elements.calendarEl || typeof FullCalendar === "undefined")
 			return;
 
 		this.elements.lockCalendar.style.display = "block"; // Affiche le calendrier une fois les données prêtes
-
-		const events = reservations.map((res) => {
-			const startDate = new Date(res.start_date);
-			const endDate = new Date(res.start_date);
-			endDate.setDate(startDate.getDate() + (parseInt(res.duration_days) || 1));
-
-			return {
-				id: res.id, // CRUCIAL : On passe l'ID SQL de la réservation
-				title:
-					res.client_name + (res.client_phone ? ` (${res.client_phone})` : ""),
-				start: res.start_date,
-				end: endDate.toISOString().split("T")[0],
-				allDay: true,
-				backgroundColor: this.getLockColor(res.lock_id),
-				color: this.getLockColor(res.lock_id),
-			};
-		});
-
-		this.renderLegend();
 
 		const calendar = new FullCalendar.Calendar(this.elements.calendarEl, {
 			initialView: window.innerWidth < 768 ? "listMonth" : "dayGridMonth",
@@ -311,7 +327,12 @@ const LockyWidget = {
 				right: "title",
 			},
 			buttonText: { today: "Aujourd'hui" },
-			events: events,
+			// Appelé au premier affichage puis à chaque changement de mois
+			events: (fetchInfo, successCallback, failureCallback) => {
+				this.fetchReservations(fetchInfo)
+					.then(successCallback)
+					.catch(failureCallback);
+			},
 			height: "auto",
 			dateClick: (info) => {
 				const dayElement = info.dayEl;

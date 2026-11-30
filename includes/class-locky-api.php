@@ -301,13 +301,31 @@ class Locky_API {
     }
 
     // Callback API : Récupère TOUTES les réservations de TOUS les cadenas
-    public static function handle_get_all_reservations() {
+    // Si "start" et "end" (Y-m-d, end exclu) sont fournis, ne renvoie que les réservations qui chevauchent cette période
+    public static function handle_get_all_reservations(WP_REST_Request $request) {
         global $wpdb;
         $table_name = $wpdb->prefix . 'locky_reservations';
 
+        $range_start = sanitize_text_field((string) $request->get_param('start'));
+        $range_end   = sanitize_text_field((string) $request->get_param('end'));
+        $date_regex  = '/^\d{4}-\d{2}-\d{2}$/';
+
+        if (preg_match($date_regex, $range_start) && preg_match($date_regex, $range_end)) {
+            $results = $wpdb->get_results($wpdb->prepare(
+                "SELECT id, lock_id, start_date, duration_days, client_name, client_phone
+                 FROM $table_name
+                 WHERE start_date < %s
+                 AND DATE_ADD(start_date, INTERVAL duration_days DAY) > %s",
+                $range_end,
+                $range_start
+            ));
+
+            return new WP_REST_Response(['success' => true, 'reservations' => $results], 200);
+        }
+
         $today = date('Y-m-d');
 
-        // Récupération des réservations futures ET de celles terminées depuis moins de 30 jours
+        // Sans période : réservations futures ET celles terminées depuis moins de 30 jours
         $results = $wpdb->get_results($wpdb->prepare(
             "SELECT id, lock_id, start_date, duration_days, client_name, client_phone
              FROM $table_name
