@@ -262,19 +262,27 @@ const LockyWidget = {
 		return this.lockColorMap[lockId];
 	},
 
+	/**
+	 * UI : Calendrier estompé et non cliquable pendant la récupération des réservations
+	 */
+	setCalendarLoading(isLoading) {
+		this.elements.calendarEl.classList.toggle("lk-is-loading", isLoading);
+		this.elements.calendarEl.setAttribute("aria-busy", isLoading);
+	},
+
 	formatLocalDate(date) {
 		const pad = (n) => String(n).padStart(2, "0");
 		return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 	},
 
 	/**
-	 * Récupère les réservations du mois affiché, +/- 1 mois, et les convertit en événements FullCalendar
+	 * Récupère les réservations du mois affiché, +/- 2 mois, et les convertit en événements FullCalendar
 	 */
 	fetchReservations(fetchInfo) {
 		// Le milieu de la plage visible tombe toujours dans le mois affiché (grille ou liste)
 		const middle = new Date((fetchInfo.start.getTime() + fetchInfo.end.getTime()) / 2);
-		const rangeStart = new Date(middle.getFullYear(), middle.getMonth() - 1, 1);
-		const rangeEnd = new Date(middle.getFullYear(), middle.getMonth() + 2, 1); // exclu
+		const rangeStart = new Date(middle.getFullYear(), middle.getMonth() - 2, 1);
+		const rangeEnd = new Date(middle.getFullYear(), middle.getMonth() + 3, 1); // exclu
 
 		const params = new URLSearchParams({
 			start: this.formatLocalDate(rangeStart),
@@ -333,6 +341,8 @@ const LockyWidget = {
 					.then(successCallback)
 					.catch(failureCallback);
 			},
+			// Appelé au début et à la fin de chaque récupération des réservations
+			loading: (isLoading) => this.setCalendarLoading(isLoading),
 			height: "auto",
 			dateClick: (info) => {
 				const dayElement = info.dayEl;

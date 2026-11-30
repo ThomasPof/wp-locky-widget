@@ -22,6 +22,14 @@
     background: #ffffff;
     font-family: inherit;
 }
+#lk-calendar-component .fc-view-harness{
+    transition: opacity 0.2s ease;
+}
+#lk-calendar-component.lk-is-loading .fc-view-harness {
+    opacity: 0.5;
+    pointer-events: none;
+    transition: none;
+}
 #lk-initial-loading {
     width: 100%;
     display: flex;
